@@ -1,9 +1,5 @@
 name: Build unsigned IPA
 
-# Собирает Telegram-iOS (твой форк) без Mac: раннер GitHub = macOS 27 + Xcode 27.1,
-# подпись фейковая (build-system/fake-codesigning), на выходе — unsigned .ipa.
-# Подписываешь его уже на Windows через Sideloadly/AltStore своим Apple ID.
-
 on:
   workflow_dispatch:
   push:
@@ -16,45 +12,40 @@ concurrency:
 
 jobs:
   build:
-    # ВАЖНО: лейбл xcode-27 = macOS 27 + Xcode 27.1 по умолчанию.
-    # Именно эти версии требует versions.json (xcode: 27.1, macos: 27).
-    # Если GitHub уберёт этот лейбл — смотри macos-latest и шаг выбора Xcode ниже.
-    runs-on: xcode-27
-    timeout-minutes: 360 # полная сборка ~1.5-3 ч, лимит джобы 6 ч
+    runs-on: macos-latest
+    timeout-minutes: 360
 
     env:
-      # Канонический путь: нужен, чтобы кэш bazel переиспользовался между запусками
-      # (пути к исходникам попадают в бинарь, поэтому они должны быть стабильны).
       SOURCE_DIR: /Users/Shared/telegram-ios
       BAZEL_USER_ROOT: /private/var/tmp/_bazel_containerhost
 
     steps:
-      - name: Checkout (с сабмодулями)
+      - name: Checkout (with submodules)
         uses: actions/checkout@v4
         with:
           submodules: recursive
-          fetch-depth: 0 # нужен git rev-list --count HEAD для номера сборки
+          fetch-depth: 0
 
-      - name: Диагностика окружения
+      - name: Diagnose environment
         run: |
           sw_vers
           xcodebuild -version
           bazel --version || true
           python3 --version
 
-      - name: Выбрать Xcode из versions.json
+      - name: Select Xcode from versions.json
         run: |
           set -euo pipefail
-          XCODE_VERSION=$(python3 -c 'import json;print(json.load(open("versions.json"))["xcode"])')
-          echo "versions.json требует Xcode $XCODE_VERSION"
-          if [ -d "/Applications/Xcode_$XCODE_VERSION.app" ]; then
-            sudo xcode-select -s "/Applications/Xcode_$XCODE_VERSION.app/Contents/Developer"
+          V=$(python3 -c 'import json;print(json.load(open("versions.json"))["xcode"])')
+          echo "versions.json wants Xcode $V"
+          if [ -d "/Applications/Xcode_$V.app" ]; then
+            sudo xcode-select -s "/Applications/Xcode_$V.app/Contents/Developer"
           else
-            echo "::warning::Xcode $XCODE_VERSION не найден на раннере, остаёмся на дефолтном"
+            echo "::warning::Xcode $V not found, using default"
           fi
           xcodebuild -version
 
-      - name: Кэш bazel
+      - name: Restore Bazel cache
         uses: actions/cache@v4
         with:
           path: ${{ env.BAZEL_USER_ROOT }}
@@ -63,14 +54,14 @@ jobs:
             bazel-${{ hashFiles('MODULE.bazel.lock', 'versions.json') }}-
             bazel-
 
-      - name: Каноническая директория исходников
+      - name: Canonical source directory
         run: |
           set -euo pipefail
           sudo mkdir -p /Users/Shared
           rm -rf "$SOURCE_DIR"
           cp -R "$GITHUB_WORKSPACE" "$SOURCE_DIR"
 
-      - name: Сборка (release_arm64, фейковая подпись)
+      - name: Build (release_arm64, fake codesigning)
         run: |
           set -euo pipefail
           cd "$SOURCE_DIR"
@@ -78,24 +69,20 @@ jobs:
           export APP_VERSION=$(python3 -c 'import json;print(json.load(open("versions.json"))["app"])')
           OFFSET=$(cat build_number_offset)
           export BUILD_NUMBER=$(( $(git rev-list --count HEAD) + OFFSET ))
-          echo "Собираем $APP_VERSION ($BUILD_NUMBER)"
+          echo "Building $APP_VERSION ($BUILD_NUMBER)"
 
-          # Само-подписанные сертификаты: нужны, чтобы цепочка codesign не падала.
           python3 build-system/Make/ImportCertificates.py --path build-system/fake-codesigning/certs
 
           python3 -u build-system/Make/Make.py \
             --bazelUserRoot="$BAZEL_USER_ROOT" \
+            --overrideXcodeVersion \
             build \
             --configurationPath="build-system/my-configuration.json" \
             --codesigningInformationPath=build-system/fake-codesigning \
             --configuration=release_arm64 \
             --buildNumber="$BUILD_NUMBER"
 
-          # Если Xcode на раннере не совпал с versions.json, Make.py может ругаться
-          # на версию. Тогда добавь к вызову выше флаг:
-          #   --overrideXcodeVersion
-
-      - name: Собрать артефакты
+      - name: Collect artifacts
         if: success()
         run: |
           set -euo pipefail
@@ -106,19 +93,10 @@ jobs:
           done
           ls -lh build/artifacts
 
-      - name: Загрузить IPA
+      - name: Upload IPA
         if: success()
         uses: actions/upload-artifact@v4
         with:
           name: telegram-unsigned-ipa
           path: ${{ env.SOURCE_DIR }}/build/artifacts/*.ipa
           retention-days: 14
-
-      - name: Загрузить dSYM (пригодится для крашлогов)
-        if: success()
-        uses: actions/upload-artifact@v4
-        with:
-          name: telegram-dsyms
-          path: ${{ env.SOURCE_DIR }}/build/artifacts/dSYMs
-          retention-days: 14
-          if-no-files-found: ignore
